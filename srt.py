@@ -129,10 +129,15 @@ class Subtitle(object):
         return isinstance(other, Subtitle) and vars(self) == vars(other)
 
     def __lt__(self, other):
-        return (self.start, self.end, self.index) < (
+        self_idx = (self.index is not None, self.index if self.index is not None else 0)
+        other_idx = (
+            other.index is not None,
+            other.index if other.index is not None else 0,
+        )
+        return (self.start, self.end, self_idx) < (
             other.start,
             other.end,
-            other.index,
+            other_idx,
         )
 
     def __repr__(self):
@@ -166,17 +171,22 @@ class Subtitle(object):
 
         if eol is None:
             eol = "\n"
-        elif eol != "\n":
+        elif eol != "\n" and "\n" in output_content:
             output_content = output_content.replace("\n", eol)
 
-        template = "{idx}{eol}{start} --> {end}{prop}{eol}{content}{eol}{eol}"
-        return template.format(
-            idx=self.index or 0,
-            start=timedelta_to_srt_timestamp(self.start),
-            end=timedelta_to_srt_timestamp(self.end),
-            prop=output_proprietary,
-            content=output_content,
-            eol=eol,
+        idx = 0 if self.index is None else self.index
+        start_ts = timedelta_to_srt_timestamp(self.start)
+        end_ts = timedelta_to_srt_timestamp(self.end)
+        return "%d%s%s --> %s%s%s%s%s%s" % (
+            idx,
+            eol,
+            start_ts,
+            end_ts,
+            output_proprietary,
+            eol,
+            output_content,
+            eol,
+            eol,
         )
 
 
@@ -224,11 +234,16 @@ def timedelta_to_srt_timestamp(timedelta_timestamp):
     :rtype: str
     """
 
+    sign = ""
+    if timedelta_timestamp < ZERO_TIMEDELTA:
+        sign = "-"
+        timedelta_timestamp = -timedelta_timestamp
+
     hrs, secs_remainder = divmod(timedelta_timestamp.seconds, SECONDS_IN_HOUR)
     hrs += timedelta_timestamp.days * HOURS_IN_DAY
     mins, secs = divmod(secs_remainder, SECONDS_IN_MINUTE)
     msecs = timedelta_timestamp.microseconds // MICROSECONDS_IN_MILLISECOND
-    return "%02d:%02d:%02d,%03d" % (hrs, mins, secs, msecs)
+    return "%s%02d:%02d:%02d,%03d" % (sign, hrs, mins, secs, msecs)
 
 
 def srt_timestamp_to_timedelta(timestamp):
@@ -246,11 +261,35 @@ def srt_timestamp_to_timedelta(timestamp):
     :raises TimestampParseError: If the timestamp is not parseable
     """
 
+    # Fast path for the common ASCII "HH:MM:SS,mmm" or "HH:MM:SS.mmm" format
+    if (
+        len(timestamp) == 12
+        and timestamp[2] == ":"
+        and timestamp[5] == ":"
+        and (timestamp[8] == "," or timestamp[8] == ".")
+        and timestamp.isascii()
+        and timestamp[0:2].isdigit()
+        and timestamp[3:5].isdigit()
+        and timestamp[6:8].isdigit()
+        and timestamp[9:12].isdigit()
+    ):
+        return timedelta(
+            hours=int(timestamp[0:2]),
+            minutes=int(timestamp[3:5]),
+            seconds=int(timestamp[6:8]),
+            milliseconds=int(timestamp[9:12]),
+        )
+
     match = TS_REGEX.match(timestamp)
     if match is None:
         raise TimestampParseError("Unparseable timestamp: {}".format(timestamp))
-    hrs, mins, secs, msecs = [int(m) if m else 0 for m in match.groups()]
-    return timedelta(hours=hrs, minutes=mins, seconds=secs, milliseconds=msecs)
+    g1, g2, g3, g4 = match.groups()
+    return timedelta(
+        hours=int(g1) if g1 else 0,
+        minutes=int(g2) if g2 else 0,
+        seconds=int(g3) if g3 else 0,
+        milliseconds=int(g4) if g4 else 0,
+    )
 
 
 def sort_and_reindex(subtitles, start_index=1, in_place=False, skip=True):
@@ -293,7 +332,13 @@ def sort_and_reindex(subtitles, start_index=1, in_place=False, skip=True):
     skipped_subs = 0
     for sub_num, subtitle in enumerate(sorted(subtitles), start=start_index):
         if not in_place:
-            subtitle = Subtitle(**vars(subtitle))
+            subtitle = Subtitle(
+                subtitle.index,
+                subtitle.start,
+                subtitle.end,
+                subtitle.content,
+                subtitle.proprietary,
+            )
 
         if skip:
             try:
@@ -372,26 +417,23 @@ def parse(srt, ignore_errors=False):
 
     for match in SRT_REGEX.finditer(srt):
         actual_start = match.start()
-        _check_contiguity(srt, expected_start, actual_start, ignore_errors)
+        if expected_start != actual_start:
+            _check_contiguity(srt, expected_start, actual_start, ignore_errors)
         raw_index, raw_start, raw_end, proprietary, content = match.groups()
 
         # pytype sees that this is Optional[str] and thus complains that they
         # can be None, but they can't realistically be None, since we're using
         # finditer and all match groups are mandatory in the regex.
-        content = content.replace("\r\n", "\n")  # pytype: disable=attribute-error
+        if "\r" in content:
+            content = content.replace("\r\n", "\n")  # pytype: disable=attribute-error
 
-        try:
-            raw_index = int(raw_index)
-        except ValueError:
-            # Index 123.4. Handled separately, since it's a rare case and we
-            # don't want to affect general performance.
-            #
-            # The pytype disable is for the same reason as content, above.
-            raw_index = int(raw_index.split(".")[0])  # pytype: disable=attribute-error
-        except TypeError:
-            # There's no index, so raw_index is already set to None. We'll
-            # handle this when rendering the subtitle with to_srt.
-            pass
+        if raw_index is not None:
+            try:
+                raw_index = int(raw_index)
+            except ValueError:
+                # Index 123.4. Handled separately, since it's a rare case and we
+                # don't want to affect general performance.
+                raw_index = int(raw_index.split(".")[0])  # pytype: disable=attribute-error
 
         yield Subtitle(
             index=raw_index,
@@ -403,7 +445,8 @@ def parse(srt, ignore_errors=False):
 
         expected_start = match.end()
 
-    _check_contiguity(srt, expected_start, len(srt), ignore_errors)
+    if expected_start != len(srt):
+        _check_contiguity(srt, expected_start, len(srt), ignore_errors)
 
 
 def _check_contiguity(srt, expected_start, actual_start, warn_only):

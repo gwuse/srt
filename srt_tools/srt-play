@@ -15,21 +15,26 @@ output_lock = Lock()
 
 def print_sub(sub, encoding):
     log.debug("Timer woke up to print %s", sub.content)
+    text = sub.content + "\n\n"
+    out_enc = encoding or "utf-8"
 
     with output_lock:
         try:
-            sys.stdout.write(sub.content + "\n\n")
-        except UnicodeEncodeError:  # Python 2 fallback
-            sys.stdout.write(sub.content.encode(encoding) + "\n\n")
-        sys.stdout.flush()
+            srt_tools.utils.STDOUT_BYTESTREAM.write(text.encode(out_enc))
+            srt_tools.utils.STDOUT_BYTESTREAM.flush()
+        except Exception:
+            sys.stdout.write(text)
+            sys.stdout.flush()
 
 
-def schedule(subs, encoding):
+def schedule(subs, encoding, speed=1.0):
+    if speed <= 0:
+        raise ValueError("--speed must be > 0")
     timers = set()
     log.debug("Scheduling subtitles")
 
     for sub in subs:
-        secs = sub.start.total_seconds()
+        secs = max(0.0, sub.start.total_seconds() / speed)
         cur_timer = Timer(secs, print_sub, [sub, encoding])
         cur_timer.name = "%s:%s" % (sub.index, secs)
         cur_timer.daemon = True
@@ -41,18 +46,28 @@ def schedule(subs, encoding):
         timer.start()
 
     while any(t.is_alive() for t in timers):
-        time.sleep(0.5)
+        time.sleep(0.1)
 
 
 def main():
-    examples = {"Play a subtitle": "srt play -i foo.srt"}
+    examples = {
+        "Play a subtitle": "srt play -i foo.srt",
+        "Play at 2x speed": "srt play --speed 2.0 -i foo.srt",
+    }
 
-    args = srt_tools.utils.basic_parser(
+    parser = srt_tools.utils.basic_parser(
         description=__doc__, examples=examples, no_output=True
-    ).parse_args()
+    )
+    parser.add_argument(
+        "--speed",
+        type=float,
+        default=1.0,
+        help="playback speed multiplier (default: 1.0)",
+    )
+    args = parser.parse_args()
     logging.basicConfig(level=args.log_level)
     srt_tools.utils.set_basic_args(args)
-    schedule(args.input, args.encoding)
+    schedule(args.input, args.encoding, speed=args.speed)
 
 
 if __name__ == "__main__":  # pragma: no cover

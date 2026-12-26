@@ -2,11 +2,13 @@
 
 import argparse
 import codecs
-import srt
-import logging
-import sys
 import itertools
+import logging
 import os
+import shutil
+import srt
+import sys
+import tempfile
 
 try:
     from collections.abc import MutableSequence
@@ -19,6 +21,15 @@ STDIN_BYTESTREAM = getattr(sys.stdin, "buffer", sys.stdin)
 STDOUT_BYTESTREAM = getattr(sys.stdout, "buffer", sys.stdout)
 
 DASH_STREAM_MAP = {"input": STDIN_BYTESTREAM, "output": STDOUT_BYTESTREAM}
+
+AUTO_ENCODINGS = (
+    "utf-8-sig",
+    "gb18030",
+    "big5",
+    "shift_jis",
+    "euc_kr",
+    "cp1252",
+)
 
 try:  # Python 2
     range = xrange  # pytype: disable=name-error
@@ -40,6 +51,153 @@ def dash_to_stream(arg, arg_type):
     if arg == "-":
         return DASH_STREAM_MAP[arg_type]
     return arg
+
+
+def _score_decoded_text(text, encoding):
+    """Heuristic score to disambiguate overlapping legacy CJK/Windows encodings."""
+    score = 0
+    for ch in text:
+        code = ord(ch)
+        if code < 128:
+            if code < 32 and ch not in "\r\n\t":
+                score -= 10
+            else:
+                score += 1
+        elif 0x3040 <= code <= 0x30FF:  # Japanese Hiragana / Katakana
+            score += 4
+        elif 0xAC00 <= code <= 0xD7AF:  # Korean Hangul
+            score += 4
+        elif 0x4E00 <= code <= 0x9FFF:  # CJK Unified Ideographs
+            if encoding == "gb18030":
+                try:
+                    ch.encode("gb2312")
+                    score += 3
+                except UnicodeEncodeError:
+                    score -= 2
+            elif encoding == "big5":
+                score += 2
+            else:
+                score += 1
+        elif 0x3000 <= code <= 0x303F or 0xFF01 <= code <= 0xFF5E:
+            score += 2
+        elif 0xFF61 <= code <= 0xFF9F:  # Halfwidth Katakana
+            score -= 2
+        elif 0x0080 <= code <= 0x009F or 0xE000 <= code <= 0xF8FF:
+            score -= 8
+        elif encoding == "cp1252" and 0x00A0 <= code <= 0x00FF:
+            score += 1
+        else:
+            score -= 1
+    return score
+
+
+def decode_bytes(raw_bytes, encoding=None, source_name="input"):
+    """Decode *raw_bytes* using explicit *encoding* or smart CJK/UTF auto-detection."""
+    if encoding and encoding.lower() != "auto":
+        return raw_bytes.decode(encoding), encoding
+
+    if raw_bytes.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return raw_bytes.decode("utf-16"), "utf-16"
+    if raw_bytes.startswith(codecs.BOM_UTF8):
+        return raw_bytes.decode("utf-8-sig"), "utf-8-sig"
+
+    try:
+        return raw_bytes.decode("utf-8-sig"), "utf-8-sig"
+    except UnicodeDecodeError as utf_err:
+        last_err = utf_err
+
+    candidates = []
+    for candidate in AUTO_ENCODINGS[1:]:
+        try:
+            text = raw_bytes.decode(candidate)
+            candidates.append((_score_decoded_text(text, candidate), candidate, text))
+        except UnicodeDecodeError as exc:
+            last_err = exc
+
+    if candidates:
+        # Pick highest heuristic score (stable tie-break preserves AUTO_ENCODINGS order)
+        best_score, best_enc, best_text = max(candidates, key=lambda item: item[0])
+        log.info("Auto-detected encoding %s (score=%d) for %s", best_enc, best_score, source_name)
+        return best_text, best_enc
+
+    raise last_err
+
+
+def _resolve_output_encoding(args):
+    explicit_out = getattr(args, "output_encoding", None)
+    if explicit_out:
+        enc = explicit_out
+    elif getattr(args, "encoding", None) and args.encoding.lower() != "auto":
+        enc = args.encoding
+    else:
+        enc = "utf-8"
+
+    if getattr(args, "bom", False) and enc.lower().replace("_", "-") in ("utf-8", "utf8"):
+        return "utf-8-sig"
+    return enc
+
+
+class _SafeOutputWriter(object):
+    """Deferred atomic file / stdout writer supporting --dry-run, --backup, and --bom."""
+
+    def __init__(self, target, encoding, dry_run=False, backup=False):
+        self.target = target
+        self.encoding = encoding
+        self.dry_run = dry_run
+        self.backup = backup
+        self.is_stdout = target is STDOUT_BYTESTREAM
+
+    def write(self, data):
+        if isinstance(data, bytes):
+            payload = data
+            text_preview = data.decode(self.encoding, errors="replace")
+        else:
+            text_preview = data
+            payload = data.encode(self.encoding)
+
+        if self.dry_run:
+            target_label = "stdout" if self.is_stdout else str(self.target)
+            preview_lines = text_preview.splitlines()[:24]
+            preview = os.linesep.join(preview_lines)
+            if len(text_preview.splitlines()) > 24:
+                preview += os.linesep + "..."
+            summary = (
+                "[DRY-RUN] Would write %d bytes (%s) to %s%s%s%s"
+                % (
+                    len(payload),
+                    self.encoding,
+                    target_label,
+                    os.linesep,
+                    preview,
+                    os.linesep if preview else "",
+                )
+            )
+            STDOUT_BYTESTREAM.write(summary.encode("utf-8"))
+            STDOUT_BYTESTREAM.flush()
+            return
+
+        if self.is_stdout:
+            STDOUT_BYTESTREAM.write(payload)
+            STDOUT_BYTESTREAM.flush()
+            return
+
+        abs_target = os.path.abspath(self.target)
+        target_dir = os.path.dirname(abs_target) or "."
+        if self.backup and os.path.exists(abs_target):
+            shutil.copy2(abs_target, abs_target + ".bak")
+
+        fd, tmp_path = tempfile.mkstemp(prefix=".srt_tmp_", dir=target_dir)
+        try:
+            with os.fdopen(fd, "wb") as tmp_file:
+                tmp_file.write(payload)
+            os.replace(tmp_path, abs_target)
+        except BaseException:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            raise
 
 
 def basic_parser(
@@ -64,9 +222,6 @@ def basic_parser(
         epilog="\n".join(example_lines),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-
-    # Cannot use argparse.FileType as we need to know the encoding from the
-    # args
 
     if multi_input:
         parser.add_argument(
@@ -104,6 +259,26 @@ def basic_parser(
                 action="store_true",
                 help="modify file in place",
             )
+            parser.add_argument(
+                "--backup",
+                action="store_true",
+                help="create a .bak backup before overwriting with --inplace",
+            )
+        parser.add_argument(
+            "--dry-run",
+            "-n",
+            action="store_true",
+            help="preview changes without modifying target files",
+        )
+        parser.add_argument(
+            "--bom",
+            action="store_true",
+            help="include UTF-8 BOM in output (helpful for some Windows players)",
+        )
+        parser.add_argument(
+            "--output-encoding",
+            help="explicit encoding for output (defaults to --encoding or utf-8)",
+        )
 
     shelp = "allow blank lines in output, your media player may explode"
     if hide_no_strict:
@@ -127,13 +302,26 @@ def basic_parser(
     )
 
     parser.add_argument(
-        "--encoding", "-e", help="the encoding to read/write files in (default: utf8)"
+        "--encoding",
+        "-e",
+        help="input encoding (default: auto-detect UTF-8/UTF-16/GB18030/Big5/Shift-JIS/EUC-KR)",
     )
     return parser
 
 
-def set_basic_args(args):
-    # TODO: dedupe some of this
+def _read_stream_text(stream, encoding):
+    if stream is STDIN_BYTESTREAM:
+        raw_bytes = stream.read()
+        if isinstance(raw_bytes, str):
+            return raw_bytes, encoding or "utf-8"
+        return decode_bytes(raw_bytes, encoding=encoding, source_name="stdin")
+
+    with open(stream, "rb") as f:
+        raw_bytes = f.read()
+    return decode_bytes(raw_bytes, encoding=encoding, source_name=stream)
+
+
+def set_basic_args(args, parse_input=True):
     if getattr(args, "inplace", None):
         if args.input == DASH_STREAM_MAP["input"]:
             raise ValueError("Cannot use --inplace on stdin")
@@ -143,71 +331,58 @@ def set_basic_args(args):
 
         args.output = args.input
 
-    for stream_name in ("input", "output"):
-        log.debug('Processing stream "%s"', stream_name)
+    args.input_path = None if args.input in DASH_STREAM_MAP.values() else args.input
+    args.detected_encoding = None
 
-        try:
-            stream = getattr(args, stream_name)
-        except AttributeError:
-            # For example, in the case of no_output
-            continue
-
-        # We don't use system default encoding, because usually one runs this
-        # on files they got from elsewhere. As such, be opinionated that these
-        # files are probably UTF-8. Looking for the BOM on reading allows us to
-        # be more liberal with what we accept, without adding BOMs on write.
-        read_encoding = args.encoding or "utf-8-sig"
-        write_encoding = args.encoding or "utf-8"
-
-        r_enc = codecs.getreader(read_encoding)
-        w_enc = codecs.getwriter(write_encoding)
-
-        log.debug("Got %r as stream", stream)
-        # We don't use encoding= option to open because we want to have the
-        # same universal newlines behaviour as STD{IN,OUT}_BYTESTREAM
-        if stream in DASH_STREAM_MAP.values():
-            log.debug("%s in DASH_STREAM_MAP", stream_name)
-            if stream is args.input:
-                args.input = srt.parse(
-                    r_enc(args.input).read(), ignore_errors=args.ignore_parsing_errors
+    if isinstance(args.input, MutableSequence):
+        args.input_paths = [
+            None if item in DASH_STREAM_MAP.values() else item for item in args.input
+        ]
+        parsed_inputs = []
+        detected_list = []
+        for input_item in args.input:
+            text, detected = _read_stream_text(input_item, args.encoding)
+            detected_list.append(detected)
+            if parse_input:
+                parsed_inputs.append(
+                    list(srt.parse(text, ignore_errors=args.ignore_parsing_errors))
                 )
-            elif stream is args.output:
-                # Since args.output is not in text mode (since we didn't
-                # earlier know the encoding), we have no universal newline
-                # support and need to do it ourselves
-                args.output = w_enc(args.output)
-        else:
-            log.debug("%s not in DASH_STREAM_MAP", stream_name)
-            if stream is args.input:
-                if isinstance(args.input, MutableSequence):
-                    for i, input_fn in enumerate(args.input):
-                        if input_fn in DASH_STREAM_MAP.values():
-                            if stream is args.input:
-                                args.input[i] = srt.parse(
-                                    r_enc(input_fn).read(),
-                                    ignore_errors=args.ignore_parsing_errors,
-                                )
-                        else:
-                            f = r_enc(open(input_fn, "rb"))
-                            with f:
-                                args.input[i] = srt.parse(
-                                    f.read(), ignore_errors=args.ignore_parsing_errors
-                                )
-                else:
-                    f = r_enc(open(stream, "rb"))
-                    with f:
-                        args.input = srt.parse(
-                            f.read(), ignore_errors=args.ignore_parsing_errors
-                        )
             else:
-                args.output = w_enc(open(args.output, "wb"))
+                parsed_inputs.append(text)
+        args.input = parsed_inputs
+        args.detected_encoding = detected_list[0] if detected_list else None
+    else:
+        text, detected = _read_stream_text(args.input, args.encoding)
+        args.detected_encoding = detected
+        if parse_input:
+            args.input = list(
+                srt.parse(text, ignore_errors=args.ignore_parsing_errors)
+            )
+        else:
+            args.input = text
+
+    if hasattr(args, "output"):
+        out_encoding = _resolve_output_encoding(args)
+        args.output = _SafeOutputWriter(
+            args.output,
+            encoding=out_encoding,
+            dry_run=getattr(args, "dry_run", False),
+            backup=getattr(args, "backup", False),
+        )
+
+
+def write_output(args, output):
+    """Write *output* via ``args.output`` cleanly."""
+    try:
+        args.output.write(output)
+    except (UnicodeEncodeError, TypeError):  # Python 2 / raw stream fallback
+        args.output.write(output.encode(args.encoding or "utf-8"))
 
 
 def compose_suggest_on_fail(subs, strict=True):
     try:
         return srt.compose(subs, strict=strict, eol=os.linesep, in_place=True)
-    except srt.SRTParseError as thrown_exc:
-        # Since `subs` is actually a generator
+    except srt.SRTParseError:
         log.critical(
             "Parsing failed, maybe you need to pass a different encoding "
             "with --encoding?"
@@ -222,7 +397,6 @@ def sliding_window(seq, width=2, inclusive=True):
     """
     seq_iter = iter(seq)
 
-    # Consume seq_iter up to width
     sliced = tuple(itertools.islice(seq_iter, width))
 
     if not inclusive and len(sliced) != width:

@@ -1,20 +1,55 @@
 #!/usr/bin/env python
 
-"""Filter subtitles that match or don't match a particular pattern."""
+"""Filter subtitles that match or don't match a particular pattern or script."""
 
 import importlib
-import srt_tools.utils
 import logging
+import re
+import srt_tools.utils
+from srt_tools import text_utils
 
 log = logging.getLogger(__name__)
 
 
-def strip_to_matching_lines_only(subtitles, imports, func_str, invert, per_sub):
-    for import_name in imports:
-        real_import = importlib.import_module(import_name)
-        globals()[import_name] = real_import
+def _build_predicate(imports, func_str, regex_pat, ignore_case, script_flags):
+    predicates = []
 
-    raw_func = eval(func_str)  # pylint: disable-msg=eval-used
+    if func_str:
+        for import_name in imports:
+            real_import = importlib.import_module(import_name)
+            globals()[import_name] = real_import
+        predicates.append(eval(func_str))  # pylint: disable-msg=eval-used
+
+    if regex_pat:
+        flags = re.IGNORECASE if ignore_case else 0
+        compiled = re.compile(regex_pat, flags)
+        predicates.append(lambda text, pat=compiled: bool(pat.search(text)))
+
+    for flag_fn in script_flags:
+        predicates.append(flag_fn)
+
+    if not predicates:
+        raise ValueError(
+            "Provide -f/--func, --regex, or at least one built-in script filter "
+            "(--has-cjk, --has-chinese, --has-japanese, --has-korean, --has-latin)"
+        )
+
+    if len(predicates) == 1:
+        return predicates[0]
+    return lambda text: any(fn(text) for fn in predicates)
+
+
+def strip_to_matching_lines_only(
+    subtitles,
+    imports,
+    func_str,
+    invert,
+    per_sub,
+    regex_pat=None,
+    ignore_case=False,
+    script_flags=(),
+):
+    raw_func = _build_predicate(imports, func_str, regex_pat, ignore_case, script_flags)
 
     if invert:
         func = lambda line: not raw_func(line)
@@ -35,12 +70,14 @@ def strip_to_matching_lines_only(subtitles, imports, func_str, invert, per_sub):
 
 def parse_args():
     examples = {
-        "Only include Chinese lines": "srt lines-matching -m hanzidentifier -f hanzidentifier.has_chinese",
+        "Only include Chinese lines (built-in, zero deps)": "srt lines-matching --has-chinese -i pe.srt",
+        "Only include Japanese/Chinese/Korean lines": "srt lines-matching --has-cjk -i sub.srt",
+        "Keep lines matching a regex": "srt lines-matching -r '^\\[.*\\]$' -v -i sub.srt",
         "Exclude all lines which only contain numbers": "srt lines-matching -v -f 'lambda x: x.isdigit()'",
     }
     parser = srt_tools.utils.basic_parser(description=__doc__, examples=examples)
     parser.add_argument(
-        "-f", "--func", help="a function to use to match lines", required=True
+        "-f", "--func", help="a Python callable/lambda expression to match lines"
     )
     parser.add_argument(
         "-m",
@@ -48,6 +85,42 @@ def parse_args():
         help="modules to import in the function context",
         action="append",
         default=[],
+    )
+    parser.add_argument(
+        "-r",
+        "--regex",
+        help="built-in regular expression to match lines/subtitles",
+    )
+    parser.add_argument(
+        "-I",
+        "--ignore-case",
+        action="store_true",
+        help="case-insensitive matching for --regex",
+    )
+    parser.add_argument(
+        "--has-cjk",
+        action="store_true",
+        help="match lines containing Chinese, Japanese, or Korean characters",
+    )
+    parser.add_argument(
+        "--has-chinese",
+        action="store_true",
+        help="match lines containing Chinese characters (Hanzi)",
+    )
+    parser.add_argument(
+        "--has-japanese",
+        action="store_true",
+        help="match lines containing Japanese Kana",
+    )
+    parser.add_argument(
+        "--has-korean",
+        action="store_true",
+        help="match lines containing Korean Hangul",
+    )
+    parser.add_argument(
+        "--has-latin",
+        action="store_true",
+        help="match lines containing Latin letters",
     )
     parser.add_argument(
         "-s",
@@ -67,18 +140,39 @@ def parse_args():
 def main():
     args = parse_args()
     logging.basicConfig(level=args.log_level)
+
+    script_flags = []
+    if args.has_cjk:
+        script_flags.append(text_utils.has_cjk)
+    if args.has_chinese:
+        script_flags.append(text_utils.has_chinese)
+    if args.has_japanese:
+        script_flags.append(text_utils.has_japanese)
+    if args.has_korean:
+        script_flags.append(text_utils.has_korean)
+    if args.has_latin:
+        script_flags.append(text_utils.has_latin)
+
+    if not args.func and not args.regex and not script_flags:
+        raise SystemExit(
+            "Error: provide -f/--func, --regex, or a built-in script filter (e.g. --has-chinese)"
+        )
+
     srt_tools.utils.set_basic_args(args)
     matching_subtitles_only = strip_to_matching_lines_only(
-        args.input, args.module, args.func, args.invert, args.per_subtitle
+        args.input,
+        args.module,
+        args.func,
+        args.invert,
+        args.per_subtitle,
+        regex_pat=args.regex,
+        ignore_case=args.ignore_case,
+        script_flags=script_flags,
     )
     output = srt_tools.utils.compose_suggest_on_fail(
         matching_subtitles_only, strict=args.strict
     )
-
-    try:
-        args.output.write(output)
-    except (UnicodeEncodeError, TypeError):  # Python 2 fallback
-        args.output.write(output.encode(args.encoding))
+    srt_tools.utils.write_output(args, output)
 
 
 if __name__ == "__main__":  # pragma: no cover

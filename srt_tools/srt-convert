@@ -1,0 +1,146 @@
+#!/usr/bin/env python
+
+"""Convert subtitles and lyrics between SRT, WebVTT (.vtt), LRC (.lrc), ASS/SSA (.ass), and TXT."""
+
+import logging
+import os
+import srt
+import srt_tools.utils
+from srt_tools import formats
+
+log = logging.getLogger(__name__)
+
+
+def parse_args():
+    examples = {
+        "Convert WebVTT to SRT": "srt convert -i sub.vtt -o sub.srt --to srt",
+        "Convert LRC synced lyrics to SRT": "srt convert -i song.lrc -o song.srt --to srt",
+        "Convert SRT to LRC synced lyrics": "srt convert -i song.srt -o song.lrc --to lrc",
+        "Export SRT as ASS with CJK font": "srt convert -i sub.srt -o sub.ass --to ass",
+        "Export SRT as timestamped plain text": "srt convert -i sub.srt -o transcript.txt --to txt --with-timestamps",
+    }
+
+    parser = srt_tools.utils.basic_parser(description=__doc__, examples=examples)
+    parser.add_argument(
+        "--from",
+        dest="from_fmt",
+        choices=("auto", "srt", "vtt", "lrc", "ass"),
+        default="auto",
+        help="input format (default: auto-detect by extension or content)",
+    )
+    parser.add_argument(
+        "--to",
+        dest="to_fmt",
+        choices=("srt", "vtt", "lrc", "ass", "txt"),
+        default="srt",
+        help="target output format (default: srt)",
+    )
+    parser.add_argument(
+        "--lrc-duration",
+        type=float,
+        default=5.0,
+        help="fallback/max duration in seconds for LRC cues (default: 5.0)",
+    )
+    parser.add_argument(
+        "--lrc-ms",
+        action="store_true",
+        help="use 3-digit milliseconds [mm:ss.xxx] when writing LRC",
+    )
+    parser.add_argument(
+        "--keep-tags",
+        action="store_true",
+        help="keep ASS override tags like {\\an8} when importing ASS",
+    )
+    parser.add_argument(
+        "--ass-font",
+        default="Microsoft YaHei",
+        help="font name used when exporting ASS (default: Microsoft YaHei)",
+    )
+    parser.add_argument(
+        "--ass-font-size",
+        type=int,
+        default=54,
+        help="font size used when exporting ASS (default: 54)",
+    )
+    parser.add_argument(
+        "--with-timestamps",
+        action="store_true",
+        help="include [HH:MM:SS] prefix when exporting TXT",
+    )
+    return parser.parse_args()
+
+
+def convert_text(
+    raw_text,
+    from_fmt="auto",
+    to_fmt="srt",
+    input_path=None,
+    ignore_errors=False,
+    strict=True,
+    lrc_duration=5.0,
+    lrc_ms=False,
+    keep_tags=False,
+    ass_font="Microsoft YaHei",
+    ass_font_size=54,
+    with_timestamps=False,
+    eol=None,
+):
+    if eol is None:
+        eol = os.linesep
+
+    src_fmt = (
+        formats.detect_format(path=input_path, text=raw_text)
+        if from_fmt == "auto"
+        else from_fmt
+    )
+
+    if src_fmt == "srt":
+        subs = list(srt.parse(raw_text, ignore_errors=ignore_errors))
+    elif src_fmt == "vtt":
+        subs = formats.parse_vtt(raw_text)
+    elif src_fmt == "lrc":
+        subs = formats.parse_lrc(raw_text, default_duration=lrc_duration)
+    elif src_fmt == "ass":
+        subs = formats.parse_ass(raw_text, strip_tags=not keep_tags)
+    else:
+        raise ValueError("Unsupported input format: %s" % src_fmt)
+
+    if to_fmt == "srt":
+        return srt.compose(subs, strict=strict, eol=eol, in_place=True)
+    if to_fmt == "vtt":
+        return formats.compose_vtt(subs, strict=strict, eol=eol)
+    if to_fmt == "lrc":
+        return formats.compose_lrc(subs, three_digit_ms=lrc_ms, eol=eol)
+    if to_fmt == "ass":
+        return formats.compose_ass(
+            subs, font_name=ass_font, font_size=ass_font_size, eol=eol
+        )
+    if to_fmt == "txt":
+        return formats.compose_txt(subs, with_timestamps=with_timestamps, eol=eol)
+    raise ValueError("Unsupported output format: %s" % to_fmt)
+
+
+def main():
+    args = parse_args()
+    logging.basicConfig(level=args.log_level)
+    srt_tools.utils.set_basic_args(args, parse_input=False)
+
+    output = convert_text(
+        args.input,
+        from_fmt=args.from_fmt,
+        to_fmt=args.to_fmt,
+        input_path=args.input_path,
+        ignore_errors=args.ignore_parsing_errors,
+        strict=args.strict,
+        lrc_duration=args.lrc_duration,
+        lrc_ms=args.lrc_ms,
+        keep_tags=args.keep_tags,
+        ass_font=args.ass_font,
+        ass_font_size=args.ass_font_size,
+        with_timestamps=args.with_timestamps,
+    )
+    srt_tools.utils.write_output(args, output)
+
+
+if __name__ == "__main__":  # pragma: no cover
+    main()

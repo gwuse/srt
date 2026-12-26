@@ -3,16 +3,11 @@
 """Deduplicate repeated subtitles."""
 
 import datetime
-import srt_tools.utils
 import logging
-import operator
+import srt_tools.utils
+from srt_tools import text_utils
 
 log = logging.getLogger(__name__)
-
-try:  # Python 2
-    range = xrange  # pytype: disable=name-error
-except NameError:
-    pass
 
 
 def parse_args():
@@ -35,44 +30,67 @@ def parse_args():
         "within of another to be considered a duplicate "
         "(default: 5000ms)",
     )
+    parser.add_argument(
+        "--normalize-ws",
+        action="store_true",
+        help="ignore whitespace differences when comparing subtitle text",
+    )
+    parser.add_argument(
+        "--ignore-case",
+        "-I",
+        action="store_true",
+        help="ignore case when comparing subtitle text",
+    )
 
     return parser.parse_args()
 
 
-def deduplicate_subs(orig_subs, acceptable_diff):
-    """Remove subtitles with duplicated content."""
-    indices_to_remove = []
+def _dedup_key(text, normalize_ws=False, ignore_case=False):
+    key = text_utils.normalize_whitespace(text) if normalize_ws else text
+    return key.lower() if ignore_case else key
 
-    # If we only store the subtitle itself and compare that, it's possible that
-    # we'll not only remove the duplicate, but also the _original_ subtitle if
-    # they have the same sub index/times/etc.
-    #
-    # As such, we need to also store the index in the original subs list that
-    # this entry belongs to for each subtitle prior to sorting.
+
+def deduplicate_subs(
+    orig_subs, acceptable_diff, normalize_ws=False, ignore_case=False
+):
+    """Remove subtitles with duplicated content."""
+    indices_to_remove = set()
+
     sorted_subs = sorted(
-        enumerate(orig_subs), key=lambda sub: (sub[1].content, sub[1].start)
+        enumerate(orig_subs),
+        key=lambda sub: (
+            _dedup_key(sub[1].content, normalize_ws=normalize_ws, ignore_case=ignore_case),
+            sub[1].start,
+        ),
     )
 
     for subs in srt_tools.utils.sliding_window(sorted_subs, width=2, inclusive=False):
         cur_idx, cur_sub = subs[0]
         next_idx, next_sub = subs[1]
 
-        if cur_sub.content == next_sub.content and (
+        cur_key = _dedup_key(
+            cur_sub.content, normalize_ws=normalize_ws, ignore_case=ignore_case
+        )
+        next_key = _dedup_key(
+            next_sub.content, normalize_ws=normalize_ws, ignore_case=ignore_case
+        )
+
+        if cur_key == next_key and (
             not acceptable_diff or cur_sub.start + acceptable_diff >= next_sub.start
         ):
             log.debug(
-                "Marking l%d/s%d for removal, duplicate of l%d/s%d",
+                "Marking l%d/s%s for removal, duplicate of l%d/s%s",
                 next_idx,
                 next_sub.index,
                 cur_idx,
                 cur_sub.index,
             )
-            indices_to_remove.append(next_idx)
+            indices_to_remove.add(next_idx)
 
-    offset = 0
-    for idx in indices_to_remove:
-        del orig_subs[idx - offset]
-        offset += 1
+    if indices_to_remove:
+        orig_subs[:] = [
+            sub for i, sub in enumerate(orig_subs) if i not in indices_to_remove
+        ]
 
 
 def main():
@@ -82,14 +100,15 @@ def main():
     srt_tools.utils.set_basic_args(args)
 
     subs = list(args.input)
-    deduplicate_subs(subs, args.ms)
+    deduplicate_subs(
+        subs,
+        args.ms,
+        normalize_ws=args.normalize_ws,
+        ignore_case=args.ignore_case,
+    )
 
     output = srt_tools.utils.compose_suggest_on_fail(subs, strict=args.strict)
-
-    try:
-        args.output.write(output)
-    except (UnicodeEncodeError, TypeError):  # Python 2 fallback
-        args.output.write(output.encode(args.encoding))
+    srt_tools.utils.write_output(args, output)
 
 
 if __name__ == "__main__":  # pragma: no cover

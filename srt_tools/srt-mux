@@ -1,22 +1,31 @@
 #!/usr/bin/env python
 
-"""Merge multiple subtitles together into one."""
+"""Merge multiple subtitles together into one (including bilingual cue pairing)."""
 
 import datetime
-import srt_tools.utils
 import logging
 import operator
+import srt
+import srt_tools.utils
 
 log = logging.getLogger(__name__)
 
 TOP = r"{\an8}"
 BOTTOM = r"{\an2}"
 
+SECONDARY_STYLES = {
+    "none": ("", ""),
+    "small": ('<font size="14">', "</font>"),
+    "muted": ('<font color="#cccccc">', "</font>"),
+    "italic": ("<i>", "</i>"),
+}
+
 
 def parse_args():
     examples = {
         "Merge English and Chinese subtitles": "srt mux -i eng.srt -i chs.srt -o both.srt",
         "Merge subtitles, with one on top and one at the bottom": "srt mux -t -i eng.srt -i chs.srt -o both.srt",
+        "Pair matching cues into single bilingual blocks": "srt mux -b -i chs.srt -i eng.srt -o bilingual.srt",
     }
     parser = srt_tools.utils.basic_parser(
         description=__doc__, examples=examples, multi_input=True
@@ -47,6 +56,28 @@ def parse_args():
         action="store_true",
         help="don't try to do time matching for close subtitles (see --ms)",
     )
+    parser.add_argument(
+        "-b",
+        "--bilingual",
+        action="store_true",
+        help="merge overlapping/nearby cues from two tracks into single bilingual blocks",
+    )
+    parser.add_argument(
+        "--separator",
+        default="\n",
+        help="separator between paired bilingual lines (default: newline)",
+    )
+    parser.add_argument(
+        "--secondary-style",
+        choices=sorted(SECONDARY_STYLES.keys()),
+        default="none",
+        help="optional styling applied to secondary track in --bilingual mode",
+    )
+    parser.add_argument(
+        "--swap",
+        action="store_true",
+        help="put secondary track above primary track in --bilingual mode",
+    )
     return parser.parse_args()
 
 
@@ -68,16 +99,130 @@ def merge_subs(subs, acceptable_diff, attr, width):
             future_comp = getattr(future_sub, attr)
             if current_comp + acceptable_diff > future_comp:
                 log.debug(
-                    "Merging %d's %s time into %d",
+                    "Merging %s's %s time into %s",
                     future_sub.index,
                     attr,
                     current_sub.index,
                 )
                 setattr(future_sub, attr, current_comp)
             else:
-                # Since these are sorted, and this one didn't match, we can be
-                # sure future ones won't match either.
                 break
+
+
+def _style_secondary(text, style_name):
+    prefix, suffix = SECONDARY_STYLES[style_name]
+    if not prefix and not suffix:
+        return text
+    return "%s%s%s" % (prefix, text, suffix)
+
+
+def merge_bilingual(
+    tracks,
+    tolerance,
+    separator="\n",
+    secondary_style="none",
+    swap=False,
+):
+    """Align and combine cues from multiple subtitle tracks into single bilingual cues."""
+    if not tracks:
+        return []
+    if len(tracks) == 1:
+        return list(tracks[0])
+
+    primary = sorted(tracks[0])
+    # Flatten all secondary tracks chronologically
+    secondary = sorted(sub for track in tracks[1:] for sub in track)
+    used_sec = [False] * len(secondary)
+    merged = []
+
+    sec_cursor = 0
+    sec_len = len(secondary)
+
+    for p_idx, p_sub in enumerate(primary):
+        while sec_cursor < sec_len and secondary[sec_cursor].end + tolerance < p_sub.start:
+            if not used_sec[sec_cursor]:
+                s_only = secondary[sec_cursor]
+                merged.append(
+                    srt.Subtitle(
+                        index=s_only.index,
+                        start=s_only.start,
+                        end=s_only.end,
+                        content=_style_secondary(s_only.content, secondary_style),
+                        proprietary=s_only.proprietary,
+                    )
+                )
+                used_sec[sec_cursor] = True
+            sec_cursor += 1
+
+        next_p_start = primary[p_idx + 1].start if p_idx + 1 < len(primary) else None
+        matched_indices = []
+        best_single = None
+        best_score = None
+
+        scan = sec_cursor
+        while scan < sec_len:
+            s_sub = secondary[scan]
+            if s_sub.start > p_sub.end + tolerance:
+                break
+            if not used_sec[scan]:
+                overlap = min(p_sub.end, s_sub.end) - max(p_sub.start, s_sub.start)
+                start_diff = abs(p_sub.start - s_sub.start)
+                # Ensure this secondary cue isn't clearly closer to the next primary cue
+                closer_to_next = (
+                    next_p_start is not None
+                    and abs(next_p_start - s_sub.start) < start_diff
+                    and overlap <= datetime.timedelta(0)
+                )
+                if not closer_to_next and (
+                    overlap > datetime.timedelta(0) or start_diff <= tolerance
+                ):
+                    score = (overlap.total_seconds(), -start_diff.total_seconds())
+                    if best_score is None or score > best_score:
+                        best_score = score
+                        best_single = scan
+            scan += 1
+
+        if best_single is not None:
+            matched_indices.append(best_single)
+            used_sec[best_single] = True
+
+        if matched_indices:
+            s_sub = secondary[matched_indices[0]]
+            s_content = _style_secondary(s_sub.content, secondary_style)
+            parts = [s_content, p_sub.content] if swap else [p_sub.content, s_content]
+            merged.append(
+                srt.Subtitle(
+                    index=p_sub.index,
+                    start=min(p_sub.start, s_sub.start),
+                    end=max(p_sub.end, s_sub.end),
+                    content=separator.join(parts),
+                    proprietary=p_sub.proprietary,
+                )
+            )
+        else:
+            merged.append(
+                srt.Subtitle(
+                    index=p_sub.index,
+                    start=p_sub.start,
+                    end=p_sub.end,
+                    content=p_sub.content,
+                    proprietary=p_sub.proprietary,
+                )
+            )
+
+    for idx, s_sub in enumerate(secondary):
+        if not used_sec[idx]:
+            merged.append(
+                srt.Subtitle(
+                    index=s_sub.index,
+                    start=s_sub.start,
+                    end=s_sub.end,
+                    content=_style_secondary(s_sub.content, secondary_style),
+                    proprietary=s_sub.proprietary,
+                )
+            )
+
+    return merged
 
 
 def main():
@@ -86,26 +231,31 @@ def main():
 
     srt_tools.utils.set_basic_args(args)
 
-    muxed_subs = []
-    for idx, subs in enumerate(args.input):
-        for sub in subs:
-            if args.top_and_bottom:
-                if idx % 2 == 0:
-                    sub.content = TOP + sub.content
-                else:
-                    sub.content = BOTTOM + sub.content
-            muxed_subs.append(sub)
+    if args.bilingual:
+        muxed_subs = merge_bilingual(
+            args.input,
+            args.ms,
+            separator=args.separator,
+            secondary_style=args.secondary_style,
+            swap=args.swap,
+        )
+    else:
+        muxed_subs = []
+        for idx, subs in enumerate(args.input):
+            for sub in subs:
+                if args.top_and_bottom:
+                    if idx % 2 == 0:
+                        sub.content = TOP + sub.content
+                    else:
+                        sub.content = BOTTOM + sub.content
+                muxed_subs.append(sub)
 
-    if args.no_time_matching or not args.top_and_bottom:
-        merge_subs(muxed_subs, args.ms, "start", args.width)
-        merge_subs(muxed_subs, args.ms, "end", args.width)
+        if not args.no_time_matching and not args.top_and_bottom:
+            merge_subs(muxed_subs, args.ms, "start", args.width)
+            merge_subs(muxed_subs, args.ms, "end", args.width)
 
     output = srt_tools.utils.compose_suggest_on_fail(muxed_subs, strict=args.strict)
-
-    try:
-        args.output.write(output)
-    except (UnicodeEncodeError, TypeError):  # Python 2 fallback
-        args.output.write(output.encode(args.encoding))
+    srt_tools.utils.write_output(args, output)
 
 
 if __name__ == "__main__":  # pragma: no cover

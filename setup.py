@@ -16,7 +16,14 @@ setup(
     author="Chris Down",
     author_email="chris@chrisdown.name",
     url="https://github.com/cdown/srt",
-    py_modules=["srt", "srt_tools.utils"],
+    py_modules=[
+        "srt",
+        "srt_tools.utils",
+        "srt_tools.text_utils",
+        "srt_tools.formats",
+        "srt_tools.diagnostics",
+        "srt_tools.__main__",
+    ],
     scripts=[
         "srt_tools/srt",
         "srt_tools/srt-deduplicate",
@@ -27,7 +34,15 @@ setup(
         "srt_tools/srt-mux",
         "srt_tools/srt-play",
         "srt_tools/srt-process",
+        "srt_tools/srt-convert",
+        "srt_tools/srt-check",
+        "srt_tools/srt-batch",
     ],
+    entry_points={
+        "console_scripts": [
+            "srt=srt_tools.__main__:main",
+        ],
+    },
     license="MIT",
     keywords="srt",
     classifiers=[

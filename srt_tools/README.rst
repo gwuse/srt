@@ -6,59 +6,64 @@ the Python srt_ library internally.
 Usage
 -----
 
-You can call ``srt`` directly to see a list of all available utilities.
+You can call ``srt`` directly (or ``python -m srt_tools`` on Windows / without
+installing scripts into PATH) to see a list of all available utilities.
 
 .. code::
 
     srt [utility-name] [args ...]
+    python -m srt_tools [utility-name] [args ...]
 
-Arbitrary things can be done with *srt process* and *srt lines-matching*, for
-example:
+All file-based utilities auto-detect UTF-8 (with or without BOM), UTF-16,
+GB18030/GBK, Big5, Shift-JIS, EUC-KR, and CP1252 when ``--encoding`` is omitted,
+support safe atomic ``--inplace`` writes with optional ``--backup``, ``--bom``
+for UTF-8 BOM output, and ``--dry-run`` preview.
+
+Examples without third-party dependencies:
 
 .. code::
 
-    # Strip HTML
-    srt process -m re -f 'lambda sub: re.sub("<[^<]+?>", "", sub)'
+    # Strip HTML, ASS tags, and SDH annotations, then wrap CJK lines to 36 cols
+    srt process --strip-html --strip-ass --strip-sdh --normalize-ws --wrap-width 36 -i messy.srt -o clean.srt
 
-    # Only keep Chinese subtitles
-    srt lines-matching -m hanzidentifier -f hanzidentifier.has_chinese
+    # Only keep Chinese lines (built-in, no hanzidentifier needed)
+    srt lines-matching --has-chinese -i bilingual.srt -o chs.srt
+
+    # Pair Chinese and English tracks into single bilingual cues
+    srt mux --bilingual --secondary-style small -i chs.srt -i eng.srt -o bilingual.srt
+
+    # Convert LRC synced lyrics or WebVTT to SRT (or SRT to ASS / LRC / VTT / TXT)
+    srt convert -i song.lrc -o song.srt --to srt
+    srt convert -i movie.srt -o movie.ass --to ass
+
+    # Check overlaps / reading speed / CJK line width and auto-fix safely
+    srt check --fix -p --backup -i movie.srt
+
+    # Batch convert a folder of VTT files recursively
+    srt batch convert -d ./subs --pattern "*.vtt" -r -o ./out --ext .srt -- --to srt
 
 Utilities
 ---------
 
-- *deduplicate* removes subtitles with duplicate content. If you have subtitles
-  which mistakenly repeat the same content in different subs at roughly the
-  same time, you can run this tool to remove them.
-- *fixed-timeshift* does fixed time correction. For example, if you have a
-  movie that is consistently out of sync by two seconds, you can run this tool
-  to shift the entire subtitle two seconds ahead or behind.
-- *linear-timeshift* does linear time correction. If you have a movie that
-  runs slower or faster than the subtitle that you have, it will repeatedly
-  lose sync. This tool can apply linear time corrections to all subtitles in
-  the SRT, resyncing it with the video.
-- *lines-matching* takes a function and removes lines that don't return true
-  when passed to it. For example, you can keep only lines that contain Chinese
-  by installing the hanzidentifier_ package, and running
-  ``srt lines-matching -m hanzidentifier -f hanzidentifier.has_chinese < input``.
-- *mux* can mux_ multiple subtitles together into one. For example, if you
-  have a Chinese subtitle and an English subtitle, and you want to have one
-  subtitle file that contains both, this tool can do that for you. It also
-  supports clamping subtitles starting or ending at similar times to the same
-  time to avoid subtitles jumping around the screen.
-- *normalise* standardises and cleans up SRT files. For example, it removes
-  spurious newlines, normalises timestamps, and fixes subtitle indexing to a
-  format that all media players should accept, with no noncompliant data.
-- *play* plays subtitles in the terminal at the time they are scheduled to
-  display (note: it does not clear them from the screen afterwards). If you
-  need to fast-forward to some point, you can combine it with
-  *fixed-timeshift*.
-- *process* allows processing text freely. It takes a function, similarly to
-  *lines-matching*, and changes SRT content into the return value. For example,
-  you can naively strip some basic HTML-like markup with
-  ``srt process -m re -f 'lambda sub: re.sub("<[^<]+?>", "", sub)'``. HTML-like
-  syntax is especially prevalant in `SSA/ASS`_ subtitles that have been
-  directly converted to SRT.
-
-.. _mux: https://en.wikipedia.org/wiki/Multiplexing
-.. _`SSA/ASS`: https://en.wikipedia.org/wiki/SubStation_Alpha
-.. _hanzidentifier: https://github.com/tsroten/hanzidentifier
+- *batch* runs any supported ``srt`` subcommand across a directory or glob
+  pattern (supporting ``--recursive``, ``--output-dir``, ``--inplace --backup``,
+  and ``--dry-run``).
+- *check* inspects timing overlaps, short/long cue durations, CJK-weighted
+  reading speed (CPS), wide lines, and duplicates, and can auto-repair safe
+  issues with ``--fix``.
+- *convert* converts between ``srt``, WebVTT (``.vtt``), LRC synced lyrics
+  (``.lrc``), ASS/SSA (``.ass``), and plain transcript text (``.txt``).
+- *deduplicate* removes subtitles with duplicate content (with optional
+  ``--normalize-ws`` and ``--ignore-case``).
+- *fixed-timeshift* does fixed time correction (with optional ``--clamp-zero``).
+- *linear-timeshift* does linear time correction between two anchor timestamps.
+- *lines-matching* filters lines or subtitles using built-in script predicates
+  (``--has-cjk``, ``--has-chinese``, ``--has-japanese``, ``--has-korean``,
+  ``--has-latin``), ``--regex``, or custom Python callables (``-f``).
+- *mux* merges multiple subtitles together into one, including ``--bilingual``
+  cue pairing, ``--top-and-bottom`` ASS tags, and timestamp snapping.
+- *normalise* standardises and cleans up SRT files.
+- *play* plays subtitles in the terminal at scheduled timing (with ``--speed``).
+- *process* transforms subtitle text using built-in cleanups (``--strip-html``,
+  ``--strip-ass``, ``--strip-sdh``, ``--normalize-ws``, ``--wrap-width``) or
+  custom Python callables (``-f``).

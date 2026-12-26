@@ -4,10 +4,10 @@
 
 from __future__ import division
 
-import srt
 import datetime
-import srt_tools.utils
 import logging
+import srt
+import srt_tools.utils
 
 log = logging.getLogger(__name__)
 
@@ -62,6 +62,10 @@ def parse_args():
 
 
 def calc_correction(to_start, to_end, from_start, from_end):
+    if from_end == from_start:
+        raise ValueError(
+            "from_start (--f1) and from_end (--f2) must be distinct timestamps"
+        )
     angular = (to_end - to_start) / (from_end - from_start)
     linear = to_end - angular * from_end
     return angular, linear
@@ -88,17 +92,16 @@ def linear_correct_subs(subtitles, angular, linear):
 def main():
     args = parse_args()
     logging.basicConfig(level=args.log_level)
-    angular, linear = calc_correction(
-        args.to_start, args.to_end, args.from_start, args.from_end
-    )
+    try:
+        angular, linear = calc_correction(
+            args.to_start, args.to_end, args.from_start, args.from_end
+        )
+    except ValueError as exc:
+        raise SystemExit("Error: %s" % exc)
     srt_tools.utils.set_basic_args(args)
     corrected_subs = linear_correct_subs(args.input, angular, linear)
     output = srt_tools.utils.compose_suggest_on_fail(corrected_subs, strict=args.strict)
-
-    try:
-        args.output.write(output)
-    except (UnicodeEncodeError, TypeError):  # Python 2 fallback
-        args.output.write(output.encode(args.encoding))
+    srt_tools.utils.write_output(args, output)
 
 
 if __name__ == "__main__":  # pragma: no cover

@@ -1,24 +1,43 @@
 #!/usr/bin/env python
 
-import os
-import sys
 import errno
-
+import os
+import subprocess
+import sys
 
 SRT_BIN_PREFIX = "srt-"
+TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
+REPO_ROOT = os.path.dirname(TOOLS_DIR)
+
+
+def find_local_srt_commands():
+    """Return mapping of subcommand -> full script path from sibling srt_tools/."""
+    commands = {}
+    try:
+        entries = os.listdir(TOOLS_DIR)
+    except OSError:
+        return commands
+
+    for name in entries:
+        if name.startswith(SRT_BIN_PREFIX) and not name.endswith((".pyc", ".pyo")):
+            full_path = os.path.join(TOOLS_DIR, name)
+            if os.path.isfile(full_path):
+                commands[name[len(SRT_BIN_PREFIX) :]] = full_path
+    return commands
 
 
 def find_srt_commands_in_path():
     paths = os.environ.get("PATH", "").split(os.pathsep)
 
     for path in paths:
+        if not path:
+            continue
         try:
             path_files = os.listdir(path)
         except OSError as thrown_exc:
             if thrown_exc.errno in (errno.ENOENT, errno.ENOTDIR):
                 continue
-            else:
-                raise
+            raise
 
         for path_file in path_files:
             if path_file.startswith(SRT_BIN_PREFIX):
@@ -30,7 +49,9 @@ def show_help():
         "Available commands "
         "(pass --help to a specific command for usage information):\n"
     )
-    commands = sorted(set(find_srt_commands_in_path()))
+    commands = sorted(
+        set(find_local_srt_commands().keys()) | set(find_srt_commands_in_path())
+    )
     for command in commands:
         print("- {}".format(command))
 
@@ -41,15 +62,30 @@ def main():
         sys.exit(0)
 
     command = sys.argv[1]
+    local_commands = find_local_srt_commands()
 
-    available_commands = find_srt_commands_in_path()
+    if command in local_commands:
+        env = os.environ.copy()
+        existing_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = (
+            REPO_ROOT + os.pathsep + existing_pp if existing_pp else REPO_ROOT
+        )
+        rc = subprocess.call(
+            [sys.executable, local_commands[command]] + sys.argv[2:],
+            env=env,
+        )
+        sys.exit(rc)
 
+    available_commands = set(find_srt_commands_in_path())
     if command not in available_commands:
         print('Unknown command: "{}"\n'.format(command))
         show_help()
         sys.exit(1)
 
     real_command = SRT_BIN_PREFIX + command
+    if os.name == "nt":
+        rc = subprocess.call([real_command] + sys.argv[2:])
+        sys.exit(rc)
     os.execvp(real_command, [real_command] + sys.argv[2:])
 
 
